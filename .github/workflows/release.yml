@@ -1,50 +1,113 @@
-name: Draft Release
+name: CI Build
 
 on:
-  push:
-    tags: '[0-9]+.[0-9]?[0-9]?[0-9]?.?[0-9]+'
+  workflow_dispatch:
+  release:
+    types: [published]
+  pull_request:
+    branches:
+      - '**'
+  # push:
+  #   branches:
+  #     - '**'
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
+  REGISTRY: registry.greenplayer.com
 
 jobs:
-  draft:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Fetch changelog from tag
-        uses: actions/checkout@v5
-        with:
-          sparse-checkout: CHANGELOG.md
-          sparse-checkout-cone-mode: false
+  set-vars:
+    runs-on: [self-hosted, Linux, X64]
 
-      - name: Extract latest changelog entry and attach it to draft
-        uses: taiki-e/create-gh-release-action@v1
-        with:
-          changelog: CHANGELOG.md
-          draft: true
-          token: ${{ secrets.GITHUB_TOKEN }}
+    name: Set variables for CI
 
-  release:
     outputs:
-      hashes: ${{ steps.hash.outputs.hashes }}
-    runs-on: ubuntu-latest
+      branch: ${{ steps.branch.outputs.branch }}
+      tags: ${{ steps.vars.outputs.tags }}
+      sha_short: ${{ steps.vars.outputs.sha_short }}
+      repository: ${{ steps.vars.outputs.repository }}
+      arch: ${{ steps.vars.outputs.arch }}
+      docker_tags_primary: ${{ steps.docker.outputs.docker_tags_primary }}
+      docker_tags_secondary: ${{ steps.docker.outputs.docker_tags_secondary }}
+
     steps:
-      - name: Collect artifacts
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract some variables
+        id: vars
         run: |
-          wget -q https://github.com/PrivateBin/PrivateBin/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz
-          wget -q https://github.com/PrivateBin/PrivateBin/archive/refs/tags/${GITHUB_REF_NAME}.zip
+          echo "tags=$(git describe --tags HEAD)" >> $GITHUB_OUTPUT
+          echo "sha_short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+          echo "arch=$(dpkg --print-architecture)" >> $GITHUB_OUTPUT
+          echo "repository=${GITHUB_REPOSITORY,,}" >> $GITHUB_OUTPUT
 
-      - name: Generate hashes
-        shell: bash
-        id: hash
-        run: echo "hashes=$(sha256sum ${GITHUB_REF_NAME}.* | base64 -w0)" >> "$GITHUB_OUTPUT"
+      - name: Replace / by - in branch name
+        id: branch
+        run: echo "branch=${BRANCH_NAME////-}" >> $GITHUB_OUTPUT
 
-  provenance:
-    needs:
-      - release
+      - name: Create Docker tags
+        id: docker
+        run: |
+          if [ ${{ github.event_name == 'release' }} == true ]; then tags="latest"; else tags="canary"; fi
+          echo "docker_tags_primary=$tags" >> $GITHUB_OUTPUT
+          if [ ${{ github.event_name == 'release' }} == true ]; then tags="${{ steps.vars.outputs.tags }}"; else tags="${{ steps.branch.outputs.branch }}-${{ steps.vars.outputs.sha_short }}"; fi
+          echo "docker_tags_secondary=$tags" >> $GITHUB_OUTPUT
+
+      - name: Display the extracted variable
+        run: |
+          echo "branch: ${{ steps.branch.outputs.branch }}"
+          echo "tags: ${{ steps.vars.outputs.tags }}"
+          echo "sha_short: ${{ steps.vars.outputs.sha_short }}"
+          echo "arch: ${{ steps.vars.outputs.arch }}"
+          echo "repository: ${{ steps.vars.outputs.repository }}"
+          echo "docker_tags_primary: ${{ steps.docker.outputs.docker_tags_primary }}"
+          echo "docker_tags_secondary: ${{ steps.docker.outputs.docker_tags_secondary }}"
+
+  build-docker:
+    runs-on: [self-hosted, Linux, X64]
+
     permissions:
-      actions: read
-      id-token: write
-      contents: write
-    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
-    with:
-      base64-subjects: "${{ needs.release.outputs.hashes }}"
-      draft-release: true
-      upload-assets: true
+      contents: read
+      packages: write
+
+    name: Build and push docker image
+
+    needs:
+      - set-vars
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          cache-image: false
+
+      - name: Set up Docker Buildx (Fresh Instance)
+        run: |
+          docker buildx create --name run_${{ github.run_id }}_${{ github.run_attempt }} --use
+          docker buildx inspect --bootstrap
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Build and push - ${{ needs.set-vars.outputs.repository }}:${{ needs.set-vars.outputs.docker_tags_secondary }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./docker/production/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ needs.set-vars.outputs.repository }}:${{ needs.set-vars.outputs.docker_tags_primary }},${{ env.REGISTRY }}/${{ needs.set-vars.outputs.repository }}:${{ needs.set-vars.outputs.docker_tags_secondary }}
+          cache-from: type=local,src=/tmp/.buildx-cache/${{ needs.set-vars.outputs.repository }}
+          cache-to: type=local,dest=/tmp/.buildx-cache/${{ needs.set-vars.outputs.repository }}
