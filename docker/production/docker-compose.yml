@@ -1,0 +1,5 @@
+services:
+  secret:
+    image: test
+    ports:
+      - 8000:80
